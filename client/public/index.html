@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Restaurant Voice Booking Agent</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body { font-family: system-ui, sans-serif; background:#020617; color:#f9fafb; margin:0; min-height:100vh; }
+      .app-shell { display:flex; min-height:100vh; }
+      .sidebar { width:220px; background:#020617; border-right:1px solid #1e293b; padding:16px 14px; box-sizing:border-box; }
+      .sidebar h2 { margin:0 0 12px; font-size:1.1rem; }
+      .nav-btn { width:100%; text-align:left; border:none; border-radius:999px; padding:9px 12px; margin-bottom:6px; cursor:pointer; background:#020617; color:#e5e7eb; border:1px solid #1e293b; font-size:0.85rem; }
+      .nav-btn.active { background:#22c55e; color:#022c22; border-color:#22c55e; }
+      .main { flex:1; display:flex; justify-content:center; align-items:center; padding:24px; box-sizing:border-box; }
+      .card { background:#020617; border-radius:16px; padding:24px 28px; max-width:980px; width:100%; box-shadow:0 20px 40px rgba(15,23,42,0.6); border:1px solid #1e293b; }
+      .header { margin-bottom:16px; display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+      .header h1 { margin:0; font-size:1.6rem; }
+      .header p { margin:6px 0 0; font-size:0.9rem; color:#9ca3af; }
+      .log { background:#020617; border-radius:12px; border:1px solid #1e293b; padding:12px; height:220px; overflow-y:auto; font-size:0.9rem; margin:16px 0; }
+      .log-entry.user { color:#22c55e; }
+      .log-entry.agent { color:#60a5fa; }
+      .controls { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:12px; }
+      button { border:none; border-radius:999px; padding:10px 18px; cursor:pointer; font-weight:600; }
+      .primary { background:#22c55e; color:#022c22; }
+      .primary:disabled { opacity:.6; cursor:not-allowed; }
+      .secondary { background:#0b1120; color:#e5e7eb; border:1px solid #1e293b; }
+      .status { font-size:0.8rem; color:#9ca3af; }
+      .badge { font-size:0.75rem; border-radius:999px; padding:4px 8px; border:1px solid #334155; }
+      .table { width:100%; border-collapse:collapse; font-size:0.8rem; margin-top:12px; }
+      .table th, .table td { border-bottom:1px solid #1e293b; padding:8px 6px; text-align:left; }
+      .table th { font-weight:600; color:#e5e7eb; }
+      .tag { display:inline-flex; padding:2px 8px; border-radius:999px; border:1px solid #334155; font-size:0.7rem; }
+      .chip { display:inline-flex; padding:2px 8px; border-radius:999px; background:#0b1120; font-size:0.72rem; margin-right:4px; margin-bottom:4px; border:1px solid #1e293b; }
+      .analytics-row { display:flex; gap:16px; margin-top:12px; flex-wrap:wrap; }
+      .analytics-card { flex:1; min-width:220px; background:#020617; border-radius:12px; border:1px solid #1e293b; padding:10px 12px; }
+      .bar-row { display:flex; align-items:center; margin-bottom:6px; gap:6px; }
+      .bar-label { width:80px; font-size:0.75rem; color:#e5e7eb; }
+      .bar-track { flex:1; background:#020617; border-radius:999px; border:1px solid #1e293b; overflow:hidden; height:12px; }
+      .bar-fill { height:100%; background:linear-gradient(90deg,#22c55e,#22c55e); }
+      .bar-value { font-size:0.7rem; color:#9ca3af; width:40px; text-align:right; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script type="module">
+      const { useState, useEffect, useRef } = React;
+
+      const API_BASE = "http://localhost:5000";
+
+      function speak(text) {
+        if (!("speechSynthesis" in window)) return;
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = "en-IN";
+        speechSynthesis.speak(utter);
+      }
+
+      function createRecognizer(onResult, onEnd) {
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) return null;
+        const rec = new SpeechRecognition();
+        rec.lang = "en-IN";
+        rec.interimResults = false;
+        rec.maxAlternatives = 1;
+        rec.onresult = e => {
+          const transcript = e.results[0][0].transcript;
+          onResult(transcript);
+        };
+        rec.onerror = () => onEnd();
+        rec.onend = () => onEnd();
+        return rec;
+      }
+
+      const steps = [
+        "greet",
+        "getName",
+        "getGuests",
+        "getDate",
+        "getTime",
+        "getCuisine",
+        "getSpecial",
+        "getCity",
+        "confirmSeating",
+        "confirmBooking",
+        "done"
+      ];
+
+      function VoiceAgent() {
+        const [currentStep, setCurrentStep] = useState("greet");
+        const [listening, setListening] = useState(false);
+        const [log, setLog] = useState([]);
+        const [data, setData] = useState({
+          customerName: "",
+          numberOfGuests: "",
+          bookingDate: "",
+          bookingTime: "",
+          cuisinePreference: "",
+          specialRequests: "",
+          city: "",
+          seatingPreference: "indoor"
+        });
+        const [lastBooking, setLastBooking] = useState(null);
+        const [loading, setLoading] = useState(false);
+        
+        const recRef = useRef(null);
+
+        const pushLog = (role, text) => {
+          setLog(prev => [...prev, { role, text }]);
+        };
+
+        useEffect(() => {
+          handleAgentPrompt(currentStep);
+        }, [currentStep]);
+
+        function handleAgentPrompt(step) {
+          let prompt = "";
+          if (step === "greet") {
+            prompt = "Hi! I can help you book a table at our restaurant. Say anything when you're ready to start.";
+          } else if (step === "getName") prompt = "Great! May I know your name?";
+          else if (step === "getGuests") prompt = "How many guests will be joining, including you?";
+          else if (step === "getDate") prompt = "On which date would you like to book the table? You can say for example, 10th December or tomorrow.";
+          else if (step === "getTime") prompt = "At what time would you like the reservation?";
+          else if (step === "getCuisine") prompt = "Any cuisine preference like Italian, Chinese, or Indian?";
+          else if (step === "getSpecial") prompt = "Any special requests? For example birthday, anniversary, or dietary restrictions. You can say no if there are none.";
+          else if (step === "getCity") prompt = "Which city are you in? I will check the weather there for your booking date.";
+          else if (step === "confirmSeating") {
+            prompt = "Checking the weather and suggesting seating. One moment please.";
+          } else if (step === "confirmBooking") {
+            prompt = "I will confirm your booking now. Say yes to confirm or no to cancel.";
+          } else if (step === "done") {
+            prompt = "Your booking is completed. Thank you!";
+          }
+          if (prompt) {
+            pushLog("agent", prompt);
+            speak(prompt);
+          }
+        }
+
+        function startListening() {
+          if (listening) return;
+          const rec = createRecognizer(
+            transcript => {
+              pushLog("user", transcript);
+              handleTranscript(transcript);
+            },
+            () => {
+              setListening(false);
+            }
+          );
+          if (!rec) {
+            const msg = "Speech recognition is not supported in this browser.";
+            pushLog("agent", msg);
+            speak(msg);
+            return;
+          }
+          recRef.current = rec;
+          setListening(true);
+          rec.start();
+        }
+
+        function stopListening() {
+          if (recRef.current) recRef.current.stop();
+        }
+
+        function parseNumber(text) {
+          const m = text.match(/\d+/);
+          return m ? parseInt(m[0], 10) : NaN;
+        }
+
+        function handleTranscript(text) {
+          const lower = text.toLowerCase();
+          if (currentStep === "greet") {
+            setCurrentStep("getName");
+          } else if (currentStep === "getName") {
+            setData(d => ({ ...d, customerName: text.trim() }));
+            setCurrentStep("getGuests");
+          } else if (currentStep === "getGuests") {
+            const n = parseNumber(lower);
+            if (!n || n <= 0) {
+              const msg = "I didn't catch the number of guests. Please say again.";
+              pushLog("agent", msg);
+              speak(msg);
+              return;
+            }
+            setData(d => ({ ...d, numberOfGuests: n }));
+            setCurrentStep("getDate");
+          } else if (currentStep === "getDate") {
+            const dateNorm = lower.replace(/st|nd|rd|th/g, "").trim();
+            setData(d => ({ ...d, bookingDate: dateNorm }));
+            setCurrentStep("getTime");
+          } else if (currentStep === "getTime") {
+            setData(d => ({ ...d, bookingTime: text.trim() }));
+            setCurrentStep("getCuisine");
+          } else if (currentStep === "getCuisine") {
+            setData(d => ({ ...d, cuisinePreference: text.trim() }));
+            setCurrentStep("getSpecial");
+          } else if (currentStep === "getSpecial") {
+            const hasNo = lower.includes("no");
+            setData(d => ({ ...d, specialRequests: hasNo ? "" : text.trim() }));
+            setCurrentStep("getCity");
+          } else if (currentStep === "getCity") {
+            setData(d => ({ ...d, city: text.trim() }));
+            fetchWeatherAndSuggestSeating();
+          } else if (currentStep === "confirmSeating") {
+            const wantOutdoor = ["outdoor", "bahar", "bahaar", "open", "outside"];
+            const wantIndoor = ["indoor", "andar", "inside"];
+
+            if (wantOutdoor.some(w => lower.includes(w))) {
+              setData(d => ({ ...d, seatingPreference: "outdoor" }));
+            } else if (wantIndoor.some(w => lower.includes(w))) {
+              setData(d => ({ ...d, seatingPreference: "indoor" }));
+            }
+            setCurrentStep("confirmBooking");
+          } else if (currentStep === "confirmBooking") {
+            const positive = ["yes", "haan", "ha", "hanji", "sure", "ok", "okay"];
+            const negative = ["no", "nahi", "nahin", "cancel", "mat"]; 
+
+            const isYes = positive.some(w => lower.includes(w));
+            const isNo = negative.some(w => lower.includes(w));
+
+            if (isYes && !isNo) {
+              submitBooking();
+            } else if (isNo && !isYes) {
+              const msg = "Okay, I have cancelled the booking.";
+              pushLog("agent", msg);
+              speak(msg);
+              setCurrentStep("done");
+            } else {
+              const msg = "Please say clearly yes or no.";
+              pushLog("agent", msg);
+              speak(msg);
+            }
+          }
+        }
+
+        async function fetchWeatherAndSuggestSeating() {
+          setLoading(true);
+          setCurrentStep("confirmSeating");
+          try {
+            const body = {
+              customerName: data.customerName || "Guest",
+              numberOfGuests: data.numberOfGuests || 2,
+              bookingDate: data.bookingDate || new Date().toISOString().substring(0, 10),
+              bookingTime: data.bookingTime || "19:00",
+              cuisinePreference: data.cuisinePreference || "Indian",
+              specialRequests: data.specialRequests || "",
+              city: data.city || "Delhi,IN",
+              seatingPreference: data.seatingPreference || "indoor",
+              status: "pending"
+            };
+            const resp = await fetch(`${API_BASE}/api/bookings`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body)
+            });
+            const created = await resp.json();
+            setLastBooking(created);
+            const suggestion = created.weatherInfo?.suggestion || "Weather info is not available, so indoor is safer.";
+            const text =
+              suggestion + " Based on this, would you like indoor or outdoor seating?";
+            pushLog("agent", text);
+            speak(text);
+          } catch (e) {
+            const msg = "I could not fetch weather data. Let's choose indoor seating to be safe.";
+            pushLog("agent", msg);
+            speak(msg);
+          } finally {
+            setLoading(false);
+          }
+        }
+
+        async function submitBooking() {
+          setLoading(true);
+          try {
+            const created = lastBooking || {
+              ...data,
+              bookingId: "N/A"
+            };
+
+            const name = created.customerName || "Guest";
+            const guests = created.numberOfGuests || 2;
+            const date = created.bookingDate
+              ? new Date(created.bookingDate).toDateString()
+              : "your chosen date";
+            const time = created.bookingTime || "your chosen time";
+            const seating = created.seatingPreference || "indoor";
+
+            const text = `Booking confirmed! ${name}, your table for ${guests} guests is booked on ${date} at ${time} with ${seating} seating. Your booking id is ${created.bookingId || "N/A"}.`;
+            pushLog("agent", text);
+            speak(text);
+            setCurrentStep("done");
+          } catch (e) {
+            const msg = "Something went wrong while confirming the booking.";
+            pushLog("agent", msg);
+            speak(msg);
+          } finally {
+            setLoading(false);
+          }
+        }
+
+        const currentLabel = currentStep === "done" ? "Conversation finished" : `Step: ${currentStep}`;
+
+        return (
+          React.createElement("div", { className: "card" },
+            React.createElement("div", { className: "header" },
+              React.createElement("h1", null, "Restaurant Voice Booking Agent"),
+              React.createElement("p", null, "Speak to book a table with live weather-based seating suggestions.")
+            ),
+            React.createElement("div", { className: "badge" }, currentLabel),
+            React.createElement("div", { className: "log" },
+              log.map((entry, idx) =>
+                React.createElement("div", {
+                  key: idx,
+                  className: "log-entry " + entry.role
+                }, (entry.role === "agent" ? "Agent: " : "You: ") + entry.text)
+              )
+            ),
+            React.createElement("div", { className: "controls" },
+              React.createElement("button", {
+                className: "primary",
+                onClick: listening ? stopListening : startListening,
+                disabled: loading || currentStep === "done"
+              }, listening ? "Listening..." : "Hold to Speak"),
+              React.createElement("button", {
+                className: "secondary",
+                onClick: () => window.location.reload()
+              }, "Reset")
+            ),
+            React.createElement("div", { className: "status" },
+              loading ? "Talking to backend..." : "Ready. Use Chrome for best speech support."
+            )
+          )
+        );
+      }
+
+      function AdminDashboard() {
+        const [bookings, setBookings] = useState([]);
+        const [loading, setLoading] = useState(false);
+        const [error, setError] = useState("");
+
+        async function loadBookings() {
+          setLoading(true);
+          setError("");
+          try {
+            const resp = await fetch(`${API_BASE}/api/bookings`);
+            if (!resp.ok) throw new Error("Failed to fetch bookings");
+            const data = await resp.json();
+            setBookings(data);
+          } catch (e) {
+            setError(e.message || "Failed to load bookings");
+          } finally {
+            setLoading(false);
+          }
+        }
+
+        useEffect(() => {
+          loadBookings();
+        }, []);
+
+        async function handleDelete(id) {
+          if (!window.confirm("Delete this booking?")) return;
+          try {
+            const resp = await fetch(`${API_BASE}/api/bookings/${id}`, { method: "DELETE" });
+            if (!resp.ok) throw new Error("Failed to delete");
+            setBookings(prev => prev.filter(b => b.bookingId !== id));
+          } catch (e) {
+            alert(e.message || "Could not delete booking");
+          }
+        }
+
+        function computeCuisineStats(list) {
+          const counts = {};
+          list.forEach(b => {
+            const key = (b.cuisinePreference || "Unknown").trim();
+            if (!key) return;
+            counts[key] = (counts[key] || 0) + 1;
+          });
+          const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+          return entries;
+        }
+
+        function computeHourStats(list) {
+          const counts = Array.from({ length: 24 }, () => 0);
+          list.forEach(b => {
+            const time = (b.bookingTime || "").toString();
+            const m = time.match(/(\d{1,2})/);
+            if (!m) return;
+            let h = parseInt(m[1], 10);
+            if (time.toLowerCase().includes("pm") && h < 12) h += 12;
+            if (time.toLowerCase().includes("am") && h === 12) h = 0;
+            if (h >= 0 && h < 24) counts[h]++;
+          });
+          return counts;
+        }
+
+        function exportCSV() {
+          if (!bookings.length) {
+            alert("No bookings to export");
+            return;
+          }
+          const header = [
+            "bookingId",
+            "customerName",
+            "numberOfGuests",
+            "bookingDate",
+            "bookingTime",
+            "cuisinePreference",
+            "specialRequests",
+            "city",
+            "seatingPreference",
+            "status"
+          ];
+          const rows = bookings.map(b => [
+            b.bookingId,
+            b.customerName,
+            b.numberOfGuests,
+            b.bookingDate,
+            b.bookingTime,
+            b.cuisinePreference,
+            b.specialRequests,
+            b.city,
+            b.seatingPreference,
+            b.status
+          ]);
+          const esc = v => {
+            if (v == null) return "";
+            const s = String(v).replace(/"/g, '""');
+            return `"${s}"`;
+          };
+          const csv = [header.map(esc).join(","), ...rows.map(r => r.map(esc).join(","))].join("\n");
+          const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "bookings.csv";
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+        }
+
+        const cuisineStats = computeCuisineStats(bookings);
+        const hourStats = computeHourStats(bookings);
+        const maxHour = Math.max(...hourStats, 1);
+
+        return (
+          React.createElement("div", { className: "card" },
+            React.createElement("div", { className: "header" },
+              React.createElement("div", null,
+                React.createElement("h1", null, "Admin Dashboard"),
+                React.createElement("p", null, "View, analyze, and manage all bookings.")
+              ),
+              React.createElement("div", null,
+                React.createElement("button", { className: "secondary", onClick: exportCSV }, "Export CSV"),
+                React.createElement("div", { className: "status" },
+                  loading ? "Loading bookings..." : `${bookings.length} booking(s)`
+                )
+              )
+            ),
+            error && React.createElement("div", { className: "status", style: { color: "#f97373" } }, error),
+            React.createElement("table", { className: "table" },
+              React.createElement("thead", null,
+                React.createElement("tr", null,
+                  React.createElement("th", null, "Customer"),
+                  React.createElement("th", null, "Guests"),
+                  React.createElement("th", null, "Date"),
+                  React.createElement("th", null, "Time"),
+                  React.createElement("th", null, "Cuisine"),
+                  React.createElement("th", null, "Seating"),
+                  React.createElement("th", null, "Status"),
+                  React.createElement("th", null, "Actions")
+                )
+              ),
+              React.createElement("tbody", null,
+                bookings.map(b => (
+                  React.createElement("tr", { key: b.bookingId },
+                    React.createElement("td", null, b.customerName || "-"),
+                    React.createElement("td", null, b.numberOfGuests || "-"),
+                    React.createElement("td", null, b.bookingDate ? new Date(b.bookingDate).toLocaleDateString() : "-"),
+                    React.createElement("td", null, b.bookingTime || "-"),
+                    React.createElement("td", null,
+                      React.createElement("span", { className: "chip" }, b.cuisinePreference || "-")
+                    ),
+                    React.createElement("td", null,
+                      React.createElement("span", { className: "tag" }, b.seatingPreference || "-")
+                    ),
+                    React.createElement("td", null,
+                      React.createElement("span", { className: "tag" }, b.status || "-")
+                    ),
+                    React.createElement("td", null,
+                      React.createElement("button", {
+                        className: "secondary",
+                        onClick: () => handleDelete(b.bookingId)
+                      }, "Delete")
+                    )
+                  )
+                ))
+              )
+            ),
+            React.createElement("div", { className: "analytics-row" },
+              React.createElement("div", { className: "analytics-card" },
+                React.createElement("div", { className: "status" }, "Popular cuisines"),
+                cuisineStats.length === 0 && React.createElement("div", { className: "status" }, "No data yet"),
+                cuisineStats.map(([name, count]) => (
+                  React.createElement("div", { key: name, className: "bar-row" },
+                    React.createElement("div", { className: "bar-label" }, name),
+                    React.createElement("div", { className: "bar-track" },
+                      React.createElement("div", { className: "bar-fill", style: { width: `${(count / cuisineStats[0][1]) * 100}%` } })
+                    ),
+                    React.createElement("div", { className: "bar-value" }, count)
+                  )
+                ))
+              ),
+              React.createElement("div", { className: "analytics-card" },
+                React.createElement("div", { className: "status" }, "Peak hours"),
+                hourStats.every(v => v === 0) && React.createElement("div", { className: "status" }, "No data yet"),
+                hourStats.map((count, hour) => count > 0 && (
+                  React.createElement("div", { key: hour, className: "bar-row" },
+                    React.createElement("div", { className: "bar-label" }, `${hour.toString().padStart(2, "0")}:00`),
+                    React.createElement("div", { className: "bar-track" },
+                      React.createElement("div", { className: "bar-fill", style: { width: `${(count / maxHour) * 100}%` } })
+                    ),
+                    React.createElement("div", { className: "bar-value" }, count)
+                  )
+                ))
+              )
+            )
+          )
+        );
+      }
+
+      function AppShell() {
+        const [view, setView] = useState("voice");
+        return (
+          React.createElement("div", { className: "app-shell" },
+            React.createElement("aside", { className: "sidebar" },
+              React.createElement("h2", null, "Vaiu Agent"),
+              React.createElement("button", {
+                className: "nav-btn" + (view === "voice" ? " active" : ""),
+                onClick: () => setView("voice")
+              }, "Voice Booking"),
+              React.createElement("button", {
+                className: "nav-btn" + (view === "admin" ? " active" : ""),
+                onClick: () => setView("admin")
+              }, "Admin Dashboard")
+            ),
+            React.createElement("main", { className: "main" },
+              view === "voice"
+                ? React.createElement(VoiceAgent, null)
+                : React.createElement(AdminDashboard, null)
+            )
+          )
+        );
+      }
+
+      const root = ReactDOM.createRoot(document.getElementById("root"));
+      root.render(React.createElement(AppShell));
+    </script>
+  </body>
+</html>
